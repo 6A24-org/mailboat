@@ -83,6 +83,7 @@ defaults
 frontend fe
   bind unix@{sock} mode 600
   http-request use-service lua.c_probe if {{ path /c }}
+  http-request use-service lua.mcp_probe if {{ path /m }}
   http-request use-service lua.parse_probe
 """
 
@@ -287,6 +288,66 @@ C_VECTORS = [
 ]
 
 
+# --- MCP (mailboat_mcp.lua) -----------------------------------------------------------
+def rpc(**fields):
+    m = {"jsonrpc": "2.0"}
+    m.update(fields)
+    return json.dumps(m).encode()
+
+
+# (body, headers, expected line or prefix ending in "*")
+MCP_VECTORS = [
+    (rpc(id=1, method="tools/call", params={"name": "search", "arguments": {}}), {},
+     "OK kind=request method=tools/call name=search"),
+    (rpc(id="a-7", method="resources/read", params={"uri": "file:///etc/motd"}), {},
+     "OK kind=request method=resources/read name=file:///etc/motd"),
+    (rpc(id=2, method="prompts/get", params={"name": "summarise"}), {},
+     "OK kind=request method=prompts/get name=summarise"),
+    (rpc(id=3, method="tools/list"), {}, "OK kind=request method=tools/list name=-"),
+    (rpc(method="notifications/initialized"), {}, "OK kind=notification method=notifications/initialized name=-"),
+    (rpc(id=4, result={}), {}, "OK kind=response method=- name=-"),
+    (rpc(id=5, error={"code": -1, "message": "x"}), {}, "OK kind=response method=- name=-"),
+    # mirror headers (revision 2026-07-28) that AGREE are fine
+    (rpc(id=6, method="tools/call", params={"name": "search"}), {"Mcp-Method": "tools/call", "Mcp-Name": "search"},
+     "OK kind=request method=tools/call name=search"),
+    # ...and any disagreement is refused: the router never picks a reading
+    (rpc(id=7, method="tools/call", params={"name": "search"}), {"Mcp-Name": "delete_everything"},
+     "ERR -32600 Mcp-Name header does not match the body"),
+    (rpc(id=8, method="tools/call", params={"name": "search"}), {"Mcp-Method": "tools/list"},
+     "ERR -32600 Mcp-Method header does not match the body"),
+    (rpc(id=9, method="tools/list"), {"Mcp-Name": "search"},
+     "ERR -32600 Mcp-Name header does not match the body"),
+    # refused shapes
+    (b'[' + rpc(id=1, method="ping") + b']', {}, "ERR -32600 batches are not allowed*"),
+    (b'"ping"', {}, "ERR -32600 message must be a JSON object"),
+    (json.dumps({"jsonrpc": "1.0", "id": 1, "method": "ping"}).encode(), {}, 'ERR -32600 jsonrpc must be "2.0"'),
+    (json.dumps({"id": 1, "method": "ping"}).encode(), {}, 'ERR -32600 jsonrpc must be "2.0"'),
+    (rpc(id=None, method="ping"), {}, "ERR -32600 id must be a string or an integer"),
+    (rpc(id=1.5, method="ping"), {}, "ERR -32600 id must be a string or an integer"),
+    (rpc(id=True, method="ping"), {}, "ERR -32600 id must be a string or an integer"),
+    (rpc(id=1, method=""), {}, "ERR -32600 method must be a non-empty string"),
+    (rpc(id=1, method=7), {}, "ERR -32600 method must be a non-empty string"),
+    (rpc(id=1, method="ping", result={}), {}, "ERR -32600 a request or notification must not carry result or error"),
+    (rpc(id=1, method="ping", params="x"), {}, "ERR -32600 params must be an object or an array"),
+    (rpc(id=1, method="tools/call", params={}), {}, "ERR -32600 tools/call needs params.name as a non-empty string"),
+    (rpc(id=1, method="tools/call"), {}, "ERR -32600 tools/call needs params.name as a non-empty string"),
+    (rpc(id=1, method="tools/call", params={"name": 3}), {}, "ERR -32600 tools/call needs params.name as a non-empty string"),
+    (rpc(id=1, method="resources/read", params={"name": "x"}), {}, "ERR -32600 resources/read needs params.uri as a non-empty string"),
+    (rpc(result={}), {}, "ERR -32600 message has neither method nor id"),
+    (rpc(id=1), {}, "ERR -32600 a response must carry exactly one of result or error"),
+    (rpc(id=1, result={}, error={"code": 1, "message": "x"}), {}, "ERR -32600 a response must carry exactly one of result or error"),
+    # the strict decoder still runs first: a duplicate method is a parse error
+    (b'{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}', {}, "ERR -32700 offset 46: duplicate key"),
+]
+
+
+def run_mcp(sock):
+    for body, headers, want in MCP_VECTORS:
+        got = post(sock, body, headers, path="/m")
+        ok = got.startswith(want[:-1]) if want.endswith("*") else got == want
+        check("mcp %r %r" % (body[:60], headers), ok, "got  %r\n    want %r" % (got, want))
+
+
 def run_c(sock):
     for body, want in C_VECTORS:
         got = post(sock, body, path="/c")
@@ -463,6 +524,7 @@ def run_e2e(tmp):
         refused("browser Origin", msg(), 403, None, "", headers={"Origin": "https://example.org"})
         refused("GET on the message path", b"", 405, None, "", method="GET")
         refused("unknown path", msg(), 404, None, "", path="/v1/other")
+        refused("MCP endpoint while MCP is off", b'{"jsonrpc":"2.0","id":1,"method":"ping"}', 404, None, "", path="/mcp")
 
         # 3. A cell carrying CR LF cannot inject a header, in either direction.
         RECEIVED.clear()
@@ -540,6 +602,154 @@ def run_e2e(tmp):
             pass
 
 
+# --- end to end, MCP on: two recording MCP servers ------------------------------------
+MCP_RECEIVED = []
+
+
+def mcp_handler(server_name):
+    class McpEcho(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _answer(self, code, body, extra=None):
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Server", server_name)
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(n)
+            MCP_RECEIVED.append((server_name, self.command, {k.lower(): v for k, v in self.headers.items()}, body))
+            extra = {}
+            if b'"initialize"' in body:
+                extra["Mcp-Session-Id"] = "sess-" + server_name
+            self._answer(200, b'{"jsonrpc":"2.0","id":1,"result":{}}', extra)
+
+        def do_GET(self):
+            MCP_RECEIVED.append((server_name, "GET", {}, b""))
+            self._answer(405, b"")
+
+        def do_DELETE(self):
+            MCP_RECEIVED.append((server_name, "DELETE", {}, b""))
+            self._answer(200, b"")
+    return McpEcho
+
+
+def run_e2e_mcp(tmp):
+    front = os.path.join(tmp, "mailboat-mcp.sock")
+    back = os.path.join(tmp, "backend-mcp-c.sock")
+    m1, m2 = os.path.join(tmp, "mcp1.sock"), os.path.join(tmp, "mcp2.sock")
+    servers = [UnixServer(back, Echo), UnixServer(m1, mcp_handler("one")), UnixServer(m2, mcp_handler("two"))]
+    for srv in servers:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    # The shipped config, with its single MCP server line duplicated into two,
+    # so stickiness can be observed. Every rule tested is the shipped rule.
+    cfg_text = (LB / "haproxy-mailboat.cfg").read_text()
+    line = '  server mcp1 "${MAILBOAT_MCP_BACKEND}" check\n'
+    if line not in cfg_text:
+        e2e_check("mcp: config has the expected server line", False, "")
+        return
+    cfg_text = cfg_text.replace(line, line + line.replace("mcp1", "mcp2").replace("MAILBOAT_MCP_BACKEND", "MAILBOAT_MCP_BACKEND_2"))
+    cfg = os.path.join(tmp, "mcp.cfg")
+    with open(cfg, "w") as f:
+        f.write(cfg_text)
+    env = dict(os.environ, MAILBOAT_DIR=str(LB), MAILBOAT_SOCK=front, MAILBOAT_BACKEND="unix@" + back,
+               MAILBOAT_MCP_BACKEND="unix@" + m1, MAILBOAT_MCP_BACKEND_2="unix@" + m2)
+    proc = subprocess.Popen([HAPROXY, "-db", "-f", cfg], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        if not wait_for(lambda: os.path.exists(front) or proc.poll() is not None) or proc.poll() is not None:
+            e2e_check("mcp: haproxy starts", False, proc.stdout.read().decode(errors="replace") if proc.poll() is not None else "")
+            return
+        wait_for(lambda: request(front, "POST", "/mcp", rpc(id=0, method="ping"))[0] == 200)
+        MCP_RECEIVED.clear()
+
+        # 1. A tools/call reaches an MCP server byte for byte, with the routing headers.
+        exact = b'{ "jsonrpc":"2.0", "id":11, "method":"tools/call",\n "params":{"name":"search","arguments":{"q":"caf\xc3\xa9"}} }'
+        st, hd, body = request(front, "POST", "/mcp", exact,
+                               {"Accept": "application/json, text/event-stream", "X-Mailboat-Mcp-Name": "planted"})
+        e2e_check("mcp: delivered", st == 200, repr(st))
+        if MCP_RECEIVED:
+            _, _, bh, bbody = MCP_RECEIVED[-1]
+            e2e_check("mcp: body byte for byte", bbody == exact, repr(bbody[:60]))
+            e2e_check("mcp: method header", bh.get("x-mailboat-mcp-method") == "tools/call", repr(bh.get("x-mailboat-mcp-method")))
+            e2e_check("mcp: name header set by mailboat, not the sender", bh.get("x-mailboat-mcp-name") == "search",
+                      repr(bh.get("x-mailboat-mcp-name")))
+            e2e_check("mcp: kind header", bh.get("x-mailboat-mcp-kind") == "request", repr(bh.get("x-mailboat-mcp-kind")))
+
+        # 1b. A method with NO target name: a planted name header must not survive.
+        MCP_RECEIVED.clear()
+        request(front, "POST", "/mcp", rpc(id=12, method="tools/list"), {"X-Mailboat-Mcp-Name": "planted"})
+        if MCP_RECEIVED:
+            e2e_check("mcp: planted name stripped when the method has none",
+                      "x-mailboat-mcp-name" not in MCP_RECEIVED[-1][2], repr(MCP_RECEIVED[-1][2].get("x-mailboat-mcp-name")))
+
+        # 2. Stickiness: without a session, requests are balanced across both servers...
+        MCP_RECEIVED.clear()
+        for i in range(6):
+            request(front, "POST", "/mcp", rpc(id=i, method="tools/list"))
+        names = {r[0] for r in MCP_RECEIVED}
+        e2e_check("mcp: no session -> balanced over both servers", names == {"one", "two"}, repr(names))
+        # ...but once a server assigns Mcp-Session-Id, every later request follows it.
+        st, hd, _ = request(front, "POST", "/mcp", rpc(id=20, method="initialize", params={}))
+        sid = (hd.get("mcp-session-id") or [""])[0]
+        e2e_check("mcp: server assigned a session", sid.startswith("sess-"), repr(sid))
+        owner = sid[len("sess-"):]
+        MCP_RECEIVED.clear()
+        for i in range(6):
+            request(front, "POST", "/mcp", rpc(id=30 + i, method="tools/list"), {"Mcp-Session-Id": sid})
+        names = [r[0] for r in MCP_RECEIVED]
+        e2e_check("mcp: session sticks to the server that assigned it", len(names) == 6 and set(names) == {owner},
+                  repr(names))
+
+        # 3. Refusals are JSON-RPC errors from the proxy and never reach a server.
+        def refused_mcp(label, body, want_status, want_code, headers=None, method="POST"):
+            MCP_RECEIVED.clear()
+            st, hd, rbody = request(front, method, "/mcp", body, headers)
+            e2e_check("mcp refused, " + label + ": status", st == want_status, "%r %r" % (st, rbody[:100]))
+            e2e_check("mcp refused, " + label + ": no server reached", not MCP_RECEIVED, repr(MCP_RECEIVED[:1]))
+            if want_code is not None:
+                try:
+                    reply = json.loads(rbody)
+                except ValueError:
+                    reply = {}
+                e2e_check("mcp refused, " + label + ": JSON-RPC error " + str(want_code),
+                          reply.get("jsonrpc") == "2.0" and reply.get("error", {}).get("code") == want_code,
+                          repr(rbody[:120]))
+                return reply
+        r = refused_mcp("header disagrees", rpc(id=41, method="tools/call", params={"name": "search"}), 400, -32600,
+                        {"Mcp-Name": "delete_everything"})
+        e2e_check("mcp refused: id echoed", (r or {}).get("id") == 41, repr(r))
+        refused_mcp("mirror header twice", rpc(id=42, method="tools/call", params={"name": "search"}), 400, -32600,
+                    {"Mcp-Name": "search", "mcp-name": "search"})
+        r = refused_mcp("batch", b'[' + rpc(id=43, method="ping") + b']', 400, -32600)
+        e2e_check("mcp refused: unreadable id is null", (r or {}).get("id", "absent") is None, repr(r))
+        refused_mcp("duplicate key", b'{"jsonrpc":"2.0","id":44,"method":"ping","method":"tools/call"}', 400, -32700)
+        refused_mcp("too large", rpc(id=45, method="ping", params={"pad": "a" * 20000}), 413, -32600)
+        refused_mcp("browser Origin", rpc(id=46, method="ping"), 403, None, {"Origin": "https://example.org"})
+        refused_mcp("PUT", rpc(id=47, method="ping"), 405, None, method="PUT")
+
+        # 4. GET and DELETE (revision 2025-06-18) pass straight through, following the session.
+        MCP_RECEIVED.clear()
+        st, _, _ = request(front, "GET", "/mcp", b"", {"Mcp-Session-Id": sid})
+        st2, _, _ = request(front, "DELETE", "/mcp", b"", {"Mcp-Session-Id": sid})
+        got = [(r[0], r[1]) for r in MCP_RECEIVED]
+        e2e_check("mcp: GET and DELETE pass through to the session's server",
+                  got == [(owner, "GET"), (owner, "DELETE")] and st == 405 and st2 == 200, "%r %r %r" % (got, st, st2))
+    finally:
+        proc.terminate()
+        proc.wait(5)
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
 def main():
     if not os.access(HAPROXY, os.X_OK):
         print("SKIP: no HAProxy at %s (set MAILBOAT_HAPROXY)" % HAPROXY)
@@ -565,19 +775,21 @@ def main():
                 return 1
             run(sock)
             run_c(sock)
+            run_mcp(sock)
         finally:
             proc.terminate()
             proc.wait(5)
         run_e2e(tmp)
+        run_e2e_mcp(tmp)
 
-    total = len(VALID) + len(INVALID) + len(C_VECTORS) + 4 + E2E_COUNT
+    total = len(VALID) + len(INVALID) + len(C_VECTORS) + len(MCP_VECTORS) + 4 + E2E_COUNT
     if FAILURES:
         print("FAILED %d of %d checks:" % (len(FAILURES), total))
         for f in FAILURES:
             print("  - " + f)
         return 1
-    print("ok: %d checks (%d valid, %d invalid, %d envelope, 4 controls, %d end-to-end)"
-          % (total, len(VALID), len(INVALID), len(C_VECTORS), E2E_COUNT))
+    print("ok: %d checks (%d valid, %d invalid, %d envelope, %d mcp, 4 controls, %d end-to-end)"
+          % (total, len(VALID), len(INVALID), len(C_VECTORS), len(MCP_VECTORS), E2E_COUNT))
     return 0
 
 

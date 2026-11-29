@@ -139,3 +139,59 @@ local function mailboat(txn)
 end
 
 core.register_action("mailboat", { "http-req" }, mailboat, 0)
+
+-- ---------------------------------------------------------------------------
+-- lua.mailboat_mcp: the same discipline for MCP (Streamable HTTP) POSTs.
+--
+-- Variables set (txn scope):
+--   mb_ok, mb_status, mb_reply   as above; refusals are JSON-RPC errors
+--   mb_mcp_kind    string  "request", "notification" or "response"
+--   mb_mcp_method  string  e.g. "tools/call" (requests and notifications)
+--   mb_mcp_name    string  the tool or prompt name, or the resource URI,
+--                          for tools/call, prompts/get and resources/read
+-- ---------------------------------------------------------------------------
+
+local mm = require("mailboat_mcp")
+
+-- One value of a request header: nil if absent, false if sent more than once.
+local function single_header(txn, name)
+  local h = txn.http:req_get_headers()[name]
+  if h == nil then return nil end
+  if h[1] ~= nil then return false end
+  return h[0]
+end
+
+local function mcp_refuse(txn, status, id, code, reason)
+  txn:set_var("txn.mb_ok", false)
+  txn:set_var("txn.mb_status", status)
+  txn:set_var("txn.mb_reply", mm.error_body(id, code, reason, json_string))
+end
+
+local function mailboat_mcp(txn)
+  local len = txn.f:req_body_len() or 0
+  local size = txn.f:req_body_size() or 0
+  if size ~= len or len > MAX_BYTES then
+    return mcp_refuse(txn, 413, nil, mm.INVALID_REQUEST, "body too large")
+  end
+  local value, err = json.decode(txn.f:req_body() or "", { max_bytes = MAX_BYTES })
+  if value == nil then
+    return mcp_refuse(txn, 400, nil, mm.PARSE_ERROR, "parse error: " .. err)
+  end
+  local hmethod = single_header(txn, "mcp-method")
+  local hname = single_header(txn, "mcp-name")
+  if hmethod == false or hname == false then
+    return mcp_refuse(txn, 400, value.id, mm.INVALID_REQUEST, "a mirror header was sent more than once")
+  end
+  local msg, code
+  msg, err, code = mm.validate(value, { method = hmethod, name = hname })
+  if msg == nil then
+    local id = json.kind(value) == "object" and value.id or nil
+    return mcp_refuse(txn, 400, id, code, err)
+  end
+  txn:set_var("txn.mb_ok", true)
+  txn:set_var("txn.mb_mcp_kind", msg.kind)
+  if msg.method then txn:set_var("txn.mb_mcp_method", msg.method) end
+  if msg.name then txn:set_var("txn.mb_mcp_name", header_safe(msg.name)) end
+end
+
+core.register_action("mailboat_mcp", { "http-req" }, mailboat_mcp, 0)

@@ -6,7 +6,7 @@ Mailboat is for load balancing and routing the traffic of **AI agents**. When ag
 
 Mailboat reads a JSON request body with a strict decoder, validates it against a message schema, and exposes the routing fields as HAProxy transaction variables. Your ACLs route on those variables. The body is forwarded to the backend unchanged, byte for byte.
 
-This version ships one schema: **6A24 messages** (the `c:` tags of the [6A24 Protocol 1.0](https://6a24.org/protocol)). The engine is schema-independent, and other schemas can be added beside it.
+This version ships two schemas: **MCP** (the Model Context Protocol; see below) and **6A24 messages** (the `c:` tags of the [6A24 Protocol 1.0](https://6a24.org/protocol)). The engine is schema-independent, and other schemas can be added beside it.
 
 **Status:** working version. Tested on HAProxy 3.2.25; older versions are not yet tested (see Tests).
 
@@ -27,7 +27,8 @@ It also caps nesting depth and body size. A body larger than HAProxy's buffer ar
 |---|---|
 | `mailboat/mailboat_json.lua` | the strict JSON decoder (no dependencies) |
 | `mailboat/mailboat_c.lua` | the 6A24 message schema: validation and routing fields (pure Lua) |
-| `mailboat/mailboat.lua` | the HAProxy action, `lua.mailboat` |
+| `mailboat/mailboat_mcp.lua` | the MCP schema: validation and routing fields (pure Lua) |
+| `mailboat/mailboat.lua` | the HAProxy actions, `lua.mailboat` and `lua.mailboat_mcp` |
 | `mailboat/haproxy-mailboat.cfg` | a complete, runnable configuration |
 | `mailboat/test/parse_probe.lua` | test-only services used by the test suite |
 | `tests/test_mailboat.py` | the test suite |
@@ -73,6 +74,36 @@ The backend takes that slice, and it has exactly the message the sender wrote. V
 
 Stripping the envelope inside the proxy, so the backend receives only the nested message, needs an HAProxy Lua *filter* rather than an action. That is planned, not yet built.
 
+## MCP: route model-context traffic on what it says
+
+Set `MAILBOAT_MCP_BACKEND` and mailboat serves an MCP endpoint at `/mcp` (Streamable HTTP). Leave it unset and `/mcp` answers 404. Checked against the MCP specification revisions **2025-06-18** and **2026-07-28**.
+
+Every POST must be **one JSON-RPC 2.0 message**, and is refused otherwise:
+
+- no batches (a top-level array);
+- a request has `method` and an `id` that is a string or an integer, never null; a notification has `method` and no `id`; a response has an `id` and exactly one of `result` or `error`;
+- `tools/call` and `prompts/get` must name their target in `params.name`, and `resources/read` in `params.uri`.
+
+**Mirror headers must agree with the body.** Revision 2026-07-28 has clients repeat the method and target name in `Mcp-Method` and `Mcp-Name`. A header that disagrees with the body is refused, and so is a mirror header sent twice. Mailboat never picks one reading: routing always uses the validated body.
+
+Routing fields, as variables for your ACLs and as headers for the backend:
+
+| variable | header | value |
+|---|---|---|
+| `txn.mb_mcp_kind` | `x-mailboat-mcp-kind` | `request`, `notification` or `response` |
+| `txn.mb_mcp_method` | `x-mailboat-mcp-method` | e.g. `tools/call` |
+| `txn.mb_mcp_name` | `x-mailboat-mcp-name` | the tool or prompt name, or the resource URI |
+
+To send particular tools to their own servers:
+
+```
+use_backend be_mcp_search if is_mcp { var(txn.mb_mcp_name) -m beg search_ }
+```
+
+**Sessions** (revision 2025-06-18): a server assigns `Mcp-Session-Id` in its reply to `initialize`. Mailboat **learns** the session from that response and sends every later request carrying it to the same server. `GET` and `DELETE` on `/mcp` carry no body and pass straight through, following the session. Without a session, requests are balanced normally.
+
+**Refusals are JSON-RPC errors**, so an MCP client understands them: `-32700` for a body that cannot be parsed (including duplicate keys), `-32600` for an invalid message. The request's `id` is echoed when it could be read, and is `null` otherwise. A request with an `Origin` header is refused with 403, as the specification requires for DNS-rebinding protection.
+
 ## Replies carry the proxy's own status
 
 Every reply to a message carries a `6a24-status` header, written from the proxy's side:
@@ -95,6 +126,7 @@ MAILBOAT_DIR=/path/to/mailboat \
 MAILBOAT_SOCK=/run/user/$UID/mailboat.sock \
 MAILBOAT_BACKEND=unix@/run/user/$UID/backend.sock \
 MAILBOAT_LOCAL_SCOPE=system:name:example.org \
+MAILBOAT_MCP_BACKEND=127.0.0.1:8080 \
 haproxy -f /path/to/mailboat/haproxy-mailboat.cfg
 ```
 
@@ -109,7 +141,7 @@ python3 tests/test_mailboat.py        # needs only Python 3 and HAProxy on PATH
 MAILBOAT_HAPROXY=/path/to/haproxy python3 tests/test_mailboat.py
 ```
 
-There are 186 checks, run **inside HAProxy**:
+There are 249 checks, run **inside HAProxy**:
 - the decoder against Python's `json`, including the inputs Python accepts and mailboat must refuse;
 - the schema;
 - end to end against a recording backend. These check that the body arrives byte for byte, that sender-supplied routing headers are stripped, that a CR LF in a value cannot inject a header, that refusals never reach the backend, and that an unhealthy backend closes the door.

@@ -87,3 +87,33 @@ core.register_service("c_probe", "http", function(applet)
   applet:start_response()
   applet:send(out)
 end)
+
+-- mcp_probe: decode, then validate as an MCP message, passing the mirror
+-- headers through, and render the result on one line.
+local mm = require("mailboat_mcp")
+
+core.register_service("mcp_probe", "http", function(applet)
+  local body = applet:receive()
+  local function hdr(name)
+    local h = applet.headers[name]
+    return h and h[0] or nil
+  end
+  local value, err = json.decode(body)
+  local out
+  if value == nil then
+    out = "ERR " .. mm.PARSE_ERROR .. " " .. err
+  else
+    local msg, code
+    msg, err, code = mm.validate(value, { method = hdr("mcp-method"), name = hdr("mcp-name") })
+    if msg == nil then
+      out = "ERR " .. code .. " " .. err
+    else
+      out = string.format("OK kind=%s method=%s name=%s", msg.kind, msg.method or "-", msg.name or "-")
+    end
+  end
+  applet:set_status(200)
+  applet:add_header("content-type", "text/plain")
+  applet:add_header("content-length", tostring(#out))
+  applet:start_response()
+  applet:send(out)
+end)
