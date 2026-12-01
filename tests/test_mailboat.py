@@ -23,6 +23,9 @@ or always-ERR probe cannot pass.
 Run: python3 tests/test_mailboat.py
 HAProxy is found on PATH; override with MAILBOAT_HAPROXY=/path/to/haproxy.
 """
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -602,6 +605,70 @@ def run_e2e(tmp):
             pass
 
 
+# --- end to end, sender authentication on (MAILBOAT_KEYS) ------------------------------
+def signed(key, body, ts=None):
+    """The headers a sender adds: x-mailboat-ts and an HMAC-SHA256 over "<ts>.<body>"."""
+    ts = str(int(time.time())) if ts is None else ts
+    mac = hmac.new(key, ts.encode() + b"." + body, hashlib.sha256).digest()
+    return {"x-mailboat-ts": ts, "x-mailboat-sig": base64.b64encode(mac).decode()}
+
+
+def run_e2e_auth(tmp):
+    front = os.path.join(tmp, "auth.sock")
+    back = os.path.join(tmp, "auth-backend.sock")
+    keys = os.path.join(tmp, "keys.map")
+    k_me, k_other = b"k" * 32, b"o" * 32
+    with open(keys, "w") as f:
+        b64 = (base64.b64encode(k_me).decode(), base64.b64encode(k_other).decode())
+        f.write("alice %s\nbob %s\n" % b64)
+    os.chmod(keys, 0o600)
+    Echo.stop = False
+    server = UnixServer(back, Echo)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = dict(os.environ, MAILBOAT_DIR=str(LB), MAILBOAT_SOCK=front, MAILBOAT_BACKEND="unix@" + back,
+               MAILBOAT_LOCAL_SCOPE="mesh:node1:example.org", MAILBOAT_KEYS=keys)
+    proc = subprocess.Popen([HAPROXY, "-db", "-f", str(LB / "haproxy-mailboat.cfg")], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        if not wait_for(lambda: os.path.exists(front) or proc.poll() is not None) or proc.poll() is not None:
+            e2e_check("auth: haproxy starts", False, proc.stdout.read().decode(errors="replace") if proc.poll() else "")
+            return
+        body = msg()
+        up = wait_for(lambda: request(front, "POST", "/v1/msg", body, signed(k_me, body))[0] == 200)
+        e2e_check("auth: a signed message is delivered", up)
+        RECEIVED.clear()
+
+        def refused(label, b, headers):
+            n = len(RECEIVED)
+            st, _, ans = request(front, "POST", "/v1/msg", b, headers)
+            e2e_check("auth: %s -> 401" % label, st == 401 and b"sender authentication failed" in ans,
+                      "%r %r" % (st, ans[:80]))
+            e2e_check("auth: %s never reaches the backend" % label, len(RECEIVED) == n)
+
+        b1 = msg(body="one")
+        refused("unsigned", b1, {})
+        refused("signed with ANOTHER sender's key", b1, signed(k_other, b1))
+        refused("body changed after signing", msg(body="two"), signed(k_me, b1))
+        refused("unknown sender", msg(**{"from": "nobody"}), signed(k_me, msg(**{"from": "nobody"})))
+        refused("timestamp 5 min old", b1, signed(k_me, b1, str(int(time.time()) - 300)))
+        refused("timestamp 5 min ahead", b1, signed(k_me, b1, str(int(time.time()) + 300)))
+        refused("timestamp not a number", b1, signed(k_me, b1, "soon"))
+        h = signed(k_me, b1)
+        st, _, _ = request(front, "POST", "/v1/msg", b1, h)
+        e2e_check("auth: fresh signed message -> 200", st == 200, st)
+        if RECEIVED:
+            e2e_check("auth: the signature is not forwarded", "x-mailboat-sig" not in RECEIVED[-1][1])
+            e2e_check("auth: the body is still forwarded byte for byte", RECEIVED[-1][2] == b1)
+        refused("the same signed message again (replay)", b1, h)
+        b2 = msg(body="edge")
+        st, _, _ = request(front, "POST", "/v1/msg", b2, signed(k_me, b2, str(int(time.time()) - 55)))
+        e2e_check("auth: 55 s old is inside the window", st == 200, st)
+    finally:
+        proc.terminate()
+        proc.wait(5)
+        server.server_close()
+
+
 # --- end to end, MCP on: two recording MCP servers ------------------------------------
 MCP_RECEIVED = []
 
@@ -780,6 +847,7 @@ def main():
             proc.terminate()
             proc.wait(5)
         run_e2e(tmp)
+        run_e2e_auth(tmp)
         run_e2e_mcp(tmp)
 
     total = len(VALID) + len(INVALID) + len(C_VECTORS) + len(MCP_VECTORS) + 4 + E2E_COUNT

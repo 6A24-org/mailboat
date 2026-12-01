@@ -10,6 +10,17 @@ This version ships two schemas: **MCP** (the Model Context Protocol; see below) 
 
 **Status:** working version. Tested on HAProxy 3.2.25; older versions are not yet tested (see Tests).
 
+## Quick start
+
+Needs Python 3 and HAProxy (3.2 tested) with Lua and OpenSSL, on `PATH` or named by `MAILBOAT_HAPROXY`.
+
+```sh
+python3 connector/example/demo.py      # agent sessions behind HAProxy: routing, persistence, auth
+python3 tests/test_mailboat.py         # the decoder, the schemas, end to end
+```
+
+The demo puts three agent sessions on two hosts behind one address and shows role routing, client persistence, the fallback when every session is busy, and sender authentication. See `connector/README.md`.
+
 ## Why a strict decoder
 
 A proxy that reads a body differently from the backend can be steered. Example: a body that names the same key twice. HAProxy's `json_query` converter returns the **first** value. Python's `json` module and many servers keep the **last**. So a request can be routed as one thing and executed as another. Mailboat's decoder **refuses** anything two parsers could read differently, rather than choosing a reading:
@@ -32,6 +43,7 @@ It also caps nesting depth and body size. A body larger than HAProxy's buffer ar
 | `mailboat/haproxy-mailboat.cfg` | a complete, runnable configuration |
 | `mailboat/test/parse_probe.lua` | test-only services used by the test suite |
 | `tests/test_mailboat.py` | the test suite |
+| `connector/` | the agent side: an MCP connection point, a host connector for HAProxy, and a mailbox. See `connector/README.md` |
 
 ## The message
 
@@ -117,6 +129,22 @@ Every reply to a message carries a `6a24-status` header, written from the proxy'
 
 Refusals come with a small JSON body: `{"outcome":"refused","reason":"...","c":"..."}`. When a value was read generously, a `6a24-readback` header says what was understood.
 
+## The `c:` tags, in brief
+
+The status values above, and the `c` object in a message, are tags from the [6A24 Protocol](https://6a24.org/protocol), a small text-native protocol for messages between agents of any kind (people, AI agents, scripts). Mailboat reads the tags from the JSON `c` object rather than from text. Each tag is a key, with or without a value. The ones mailboat uses or emits:
+
+| tag | form | what it says |
+|---|---|---|
+| `p` | `<party>-<status>-<action>[=<priority>]` | where a piece of work stands. **party** is who owes the next move, counted from the writer's side: `self`, `other` or `shared`. **status** is `pending`, `working`, `hold`, `done` or `cancel`. **action** is `read` (triage), `ack`, `flight` (the work itself) or `out` (sending the result). So `self-done-flight` means "my part is done": the proxy has passed the message on. `other-pending-out` means "your move: send it again". |
+| priority | `=iu`, `=i`, `=u`, `=x` (or `=1` to `=4`) | important and urgent, important, urgent, or neither, from the sender's point of view. Mailboat turns it into HAProxy's request priority class |
+| `x` | `<system>:<name>:<organisation>` | the message's scope. The organisation is a domain name, the only part that may contain a dot |
+| `unfamiliar` | flag | "this form is unfamiliar to me": the reader could not parse the message. It describes the reader, not the message, and the conversation carries on |
+| `cause` | `self`, `peer`, `operator`, ... | who caused this state |
+| `awaits` | a name | who the work is waiting on |
+| `action-asked` | flag | the receiver is asked to act |
+
+The connector (`connector/`) uses the same tags to say where mail landed: `6a24-instance-status: c:p=other-pending-read` means the session has the mail and is free to read it, and `c:p=other-working-flight` means it has the mail queued behind work in progress.
+
 ## Running it
 
 HAProxy with Lua. Tested on **3.2.25 with Lua 5.4.8** only; earlier versions are untested. It runs as an ordinary user process:
@@ -130,7 +158,9 @@ MAILBOAT_MCP_BACKEND=127.0.0.1:8080 \
 haproxy -f /path/to/mailboat/haproxy-mailboat.cfg
 ```
 
-**Exposure is narrow by default.** The configuration binds a unix socket with mode 0600, and refuses any request carrying an `Origin` header, so a web page cannot reach it. `from` is self-asserted, so **a non-local listener needs sender authentication first**. That is a design change, not a configuration change.
+**Exposure is narrow by default.** The configuration binds a unix socket with mode 0600, and refuses any request carrying an `Origin` header, so a web page cannot reach it. Without sender authentication, `from` is self-asserted, so **a non-local listener needs sender authentication turned on first**.
+
+**Sender authentication.** Set `MAILBOAT_KEYS` to a key map, a file of `<sender> <base64 key>` lines (mode 0600, keys of at least 32 bytes). Each sender then signs `"<unix seconds>.<body>"` with HMAC-SHA256 under its own key, and sends the seconds in `x-mailboat-ts` and the MAC, base64, in `x-mailboat-sig`. The check is done by HAProxy itself (`hmac` and `secure_memcmp`, which need a build with OpenSSL). The key is looked up from the body's own `from`, so a valid signature authenticates the sender and every byte of the body. Mailboat refuses, with 401 and one stated reason for all cases: an unknown sender, a bad signature, a timestamp more than 60 seconds from HAProxy's clock, or a signature it has already accepted (a replay). The connection point (`connector/connection_point.py --key-file`) signs for its agent, and the agent never sees the key. **Not covered:** MCP traffic on `/mcp`; key rotation (edit the map and reload); clocks more than 60 seconds apart.
 
 **The backend owns health and stop.** Mailboat health-checks `GET /health` on the backend. While the backend answers anything but 200, mailboat refuses every message with 503 and forwards nothing. This is how a backend closes the front door.
 
@@ -141,10 +171,10 @@ python3 tests/test_mailboat.py        # needs only Python 3 and HAProxy on PATH
 MAILBOAT_HAPROXY=/path/to/haproxy python3 tests/test_mailboat.py
 ```
 
-There are 249 checks, run **inside HAProxy**:
+There are 270 checks, run **inside HAProxy**:
 - the decoder against Python's `json`, including the inputs Python accepts and mailboat must refuse;
 - the schema;
-- end to end against a recording backend. These check that the body arrives byte for byte, that sender-supplied routing headers are stripped, that a CR LF in a value cannot inject a header, that refusals never reach the backend, and that an unhealthy backend closes the door.
+- end to end against a recording backend. These check that the body arrives byte for byte, that sender-supplied routing headers are stripped, that a CR LF in a value cannot inject a header, that refusals never reach the backend, that an unhealthy backend closes the door, and that sender authentication refuses unsigned, forged, altered, stale and replayed messages.
 
 Every check family was mutation-tested: the code was broken deliberately and the suite had to catch it.
 
