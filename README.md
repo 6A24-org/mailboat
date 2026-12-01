@@ -16,6 +16,7 @@ Needs Python 3 and HAProxy (3.2 tested) with Lua and OpenSSL, on `PATH` or named
 
 ```sh
 python3 connector/example/demo.py      # agent sessions behind HAProxy: routing, persistence, auth
+python3 connector/example/demo.py --network   # the same, with HAProxy reached over TLS
 python3 tests/test_mailboat.py         # the decoder, the schemas, end to end
 ```
 

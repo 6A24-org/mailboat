@@ -51,10 +51,8 @@ import argparse
 import json
 import os
 import re
-import socket
 import socketserver
 import shlex
-import stat
 import subprocess
 import sys
 import threading
@@ -64,6 +62,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import reference_mailbox as rm  # noqa: E402
+import transport  # noqa: E402
 from connection_point import unix_request  # noqa: E402
 
 ROLE_PREFIX = "role-"
@@ -166,7 +165,7 @@ class CommandStateSource:
 
 class Connector:
     def __init__(self, host, sessions, *, ringer=None, fallback_sock=None, stop_file=None,
-                 log_path=None, clock=time.monotonic, on_claim=None):
+                 log_path=None, clock=time.monotonic, on_claim=None, tls=None):
         self.host = host
         self.sessions = {s.name: s for s in sessions}
         self.lock = threading.RLock()
@@ -179,6 +178,7 @@ class Connector:
         self.rings = []               # every ring attempt, in order (also logged)
         self.affinity = {}            # (sender, role) -> session: CLIENT PERSISTENCE (see pick)
         self.on_claim = on_claim      # called with the sender after a fallback claim (see main)
+        self.tls = tls                # client TLS, for a fallback mailbox at a tls:// address
 
     def log(self, **rec):
         rec["t"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -287,7 +287,7 @@ class Connector:
         for role in s.roles:
             try:
                 st, _, payload = unix_request(self.fallback_sock, "POST",
-                                              "/v1/inbox/%s%s/claim" % (ROLE_PREFIX, role), b"{}")
+                                              "/v1/inbox/%s%s/claim" % (ROLE_PREFIX, role), b"{}", tls=self.tls)
             except OSError:
                 return None
             if st != 200:
@@ -407,37 +407,35 @@ def make_agent_handler(conn):
     return AgentHandler
 
 
-def serve(conn, sock_path, agent_port):
-    if os.path.exists(sock_path):
-        if not stat.S_ISSOCK(os.lstat(sock_path).st_mode):
-            raise ValueError("%s exists and is not a socket; refusing to remove it" % sock_path)
-        os.unlink(sock_path)
-    old = os.umask(0o177)
-    try:
-        http = rm.UnixServer(sock_path, make_handler(conn))
-    finally:
-        os.umask(old)
-    os.chmod(sock_path, 0o600)
-    agent = AgentServer(("127.0.0.1", agent_port), make_agent_handler(conn))
-    return http, agent
+def serve(conn, listen_at, agent_port, agent_addr="127.0.0.1", tls=None):
+    """The HTTP servers (one per address in `listen_at`: unix socket paths and/or
+    tls://host:port) and the agent-check server. The caller runs serve_forever().
+
+    The agent-check is PLAIN TCP (HAProxy connects to it and reads one line, the
+    host's state for a role). It carries no mail. Keep it on loopback, or on a
+    private network between this host and HAProxy."""
+    if isinstance(listen_at, str):
+        listen_at = [listen_at]
+    https = [transport.listen(addr, make_handler(conn), tls) for addr in listen_at]
+    agent = AgentServer((agent_addr, agent_port), make_agent_handler(conn))
+    return https, agent
 
 
 SAFE_KEY = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
-def register(admin_sock, table, server_id, names):
+def register(admin_sock, table, server_id, names, tls=None):
     """Point HAProxy's stick table at THIS host for each name (runtime API, `set table`).
     Used for this host's sessions at start-up, and for a sender whose mail this host
     claimed from the fallback. A name is written into an admin command, so anything
-    but a plain name is refused, never escaped."""
+    but a plain name is refused, never escaped. `admin_sock` is a unix socket path or
+    tls://host:port (HAProxy's `stats socket` takes the same TLS options as `bind`)."""
     out = []
     for n in names:
         if not SAFE_KEY.fullmatch(n):
             out.append((n, "refused: not a plain name"))
             continue
-        s = socket.socket(socket.AF_UNIX)
-        s.settimeout(5)
-        s.connect(admin_sock)
+        s = transport.connect(admin_sock, 5, tls)
         s.sendall(("set table %s key %s data.server_id %d\n" % (table, n, server_id)).encode())
         resp = b""
         while True:
@@ -483,8 +481,21 @@ def main(argv=None, sources=None, add_arguments=None):
     known.update(sources or {})
     p = argparse.ArgumentParser(description="One host's connector: delivery, agent-check and mailbox for HAProxy.")
     p.add_argument("--host", required=True, help="this host's name, as HAProxy's server line knows it")
-    p.add_argument("--socket", required=True, help="unix socket for HTTP (HAProxy delivery + the mailbox API)")
-    p.add_argument("--agent-port", type=int, required=True, help="127.0.0.1 TCP port for HAProxy's agent-check")
+    p.add_argument("--socket", action="append", default=[],
+                   help="where to serve HTTP (HAProxy's deliveries + the mailbox API): a unix socket path, or "
+                        "tls://host:port for an HAProxy on another machine. Repeat for both: the agents on this "
+                        "host collect over the unix socket, HAProxy delivers over TLS")
+    p.add_argument("--agent-port", type=int, required=True, help="TCP port for HAProxy's agent-check (plain TCP)")
+    p.add_argument("--agent-addr", default="127.0.0.1",
+                   help="address for the agent-check (default 127.0.0.1). Off loopback, use a private network: "
+                        "it carries no mail, only this host's state per role")
+    p.add_argument("--tls-cert", help="this host's certificate: served on tls:// addresses, and presented as a "
+                                      "client certificate to a tls:// fallback or HAProxy admin socket")
+    p.add_argument("--tls-key", help="the key for --tls-cert")
+    p.add_argument("--tls-client-ca", help="require client certificates signed by this CA on tls:// addresses "
+                                           "(required off loopback)")
+    p.add_argument("--tls-ca", help="CA that signed the certificates of the servers this host connects to "
+                                    "(fallback, HAProxy admin); default: the system's")
     p.add_argument("--session", action="append", default=[],
                    help="name=role1+role2[,mode=ring|pull|poll][,sid=ID][,src=SOURCE]")
     p.add_argument("--state-source", choices=sorted(known), default="manual",
@@ -493,10 +504,12 @@ def main(argv=None, sources=None, add_arguments=None):
     p.add_argument("--state-interval", type=float, default=2.0, help="seconds between state polls")
     p.add_argument("--ring-command", help="command run as CMD <session> to tell an idle ring-mode session "
                                           "it has mail (it carries no content)")
-    p.add_argument("--fallback", help="unix socket of the fallback mailbox (the pools' backup server)")
+    p.add_argument("--fallback", help="the fallback mailbox's address (the pools' backup server): unix socket "
+                                      "path or tls://host:port")
     p.add_argument("--stop-file", help="while this file exists: agent says down, delivery refused")
     p.add_argument("--log", help="append-only JSONL log of every delivery and ring attempt")
-    p.add_argument("--haproxy-admin", help="HAProxy admin socket, to register sessions before first contact")
+    p.add_argument("--haproxy-admin", help="HAProxy's admin (runtime API) address: unix socket path, or "
+                                           "tls://host:port for a `stats socket` with TLS and client certificates")
     p.add_argument("--table", default="st_sessions",
                    help="stick table to register this host's SESSIONS in ('' for none)")
     p.add_argument("--client-table", help="stick table of SENDERS (client persistence): a sender whose mail "
@@ -505,6 +518,17 @@ def main(argv=None, sources=None, add_arguments=None):
     if add_arguments:
         add_arguments(p)
     a = p.parse_args(argv)
+    if not a.socket:
+        p.error("give at least one --socket")
+    if a.haproxy_admin and a.server_id is None:
+        p.error("--haproxy-admin needs --server-id")
+    for addr in a.socket + [x for x in (a.fallback, a.haproxy_admin) if x]:
+        try:
+            transport.parse_target(addr)
+        except ValueError as e:
+            p.error(str(e))
+    server_tls = transport.server_context(a.tls_cert, a.tls_key, a.tls_client_ca) if a.tls_cert else None
+    client_tls = transport.client_context(a.tls_ca, a.tls_cert, a.tls_key)
     sessions = [parse_session_spec(x) for x in a.session]
     for s in sessions:
         s.src = s.src or a.state_source
@@ -517,31 +541,37 @@ def main(argv=None, sources=None, add_arguments=None):
     on_claim = None
     if a.haproxy_admin and a.client_table:
         def on_claim(sender):
-            for n, resp in register(a.haproxy_admin, a.client_table, a.server_id, [sender]):
+            for n, resp in register(a.haproxy_admin, a.client_table, a.server_id, [sender], client_tls):
                 conn.log(op="register-client", sender=n, haproxy=resp)
     conn = Connector(a.host, sessions, ringer=ringer, fallback_sock=a.fallback,
-                     stop_file=a.stop_file, log_path=a.log, on_claim=on_claim)
-    http, agent = serve(conn, a.socket, a.agent_port)
+                     stop_file=a.stop_file, log_path=a.log, on_claim=on_claim, tls=client_tls)
+    try:
+        https, agent = serve(conn, a.socket, a.agent_port, a.agent_addr, server_tls)
+    except ValueError as e:
+        p.error(str(e))
     threading.Thread(target=agent.serve_forever, daemon=True).start()
-    if a.haproxy_admin and a.server_id is None:
-        p.error("--haproxy-admin needs --server-id")
+    for h in https[1:]:
+        threading.Thread(target=h.serve_forever, daemon=True).start()
     if a.haproxy_admin and a.table:
-        for n, resp in register(a.haproxy_admin, a.table, a.server_id, [s.name for s in sessions]):
+        for n, resp in register(a.haproxy_admin, a.table, a.server_id, [s.name for s in sessions], client_tls):
             conn.log(op="register", session=n, haproxy=resp)
     for name, src in built.items():
         threading.Thread(target=poll_states, args=(conn, name, src, a.state_interval), daemon=True).start()
-    print("host %s: http unix:%s agent 127.0.0.1:%d sessions %s" % (
-        a.host, a.socket, a.agent_port, ", ".join("%s(%s,%s)" % (s.name, "+".join(s.roles), s.mode)
-                                                 for s in sessions)), flush=True)
+    print("host %s: http %s agent %s:%d sessions %s" % (
+        a.host, " ".join(str(transport.where(h)) for h in https), a.agent_addr, a.agent_port,
+        ", ".join("%s(%s,%s)" % (s.name, "+".join(s.roles), s.mode) for s in sessions)), flush=True)
     try:
-        http.serve_forever()
+        https[0].serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        http.server_close()
+        for h in https:
+            h.server_close()
         agent.server_close()
-        if os.path.exists(a.socket):
-            os.unlink(a.socket)
+        for addr in a.socket:
+            t = transport.parse_target(addr)
+            if t.kind == "unix" and os.path.exists(t.path):
+                os.unlink(t.path)
 
 
 if __name__ == "__main__":

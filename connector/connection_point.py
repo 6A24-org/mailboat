@@ -52,12 +52,14 @@ import ipaddress
 import json
 import os
 import re
-import socket
 import socketserver
 import sys
 import threading
 import time
 import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import transport  # noqa: E402
 
 SERVER_NAME = "connection-point"
 SERVER_VERSION = "0.1.0"
@@ -137,54 +139,20 @@ class RpcError(Exception):
 
 # --- talking to mailboat and the mailbox over unix sockets --------------------------
 
-def unix_request(sock_path, method, path, body=b"", timeout=30.0, headers=()):
-    """Minimal HTTP/1.1 over a unix socket. Returns (status, headers, body)."""
-    extra = "".join("%s: %s\r\n" % kv for kv in headers)
-    hdrs = ("%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
-            "%sContent-Length: %d\r\nConnection: close\r\n\r\n" % (method, path, extra, len(body)))
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    try:
-        s.connect(sock_path)
-        s.sendall(hdrs.encode("ascii") + body)
-        chunks = []
-        while True:
-            c = s.recv(65536)
-            if not c:
-                break
-            chunks.append(c)
-    finally:
-        s.close()
-    head, _, payload = b"".join(chunks).partition(b"\r\n\r\n")
-    lines = head.decode("latin-1").split("\r\n")
-    status = int(lines[0].split()[1])
-    got = {}
-    for line in lines[1:]:
-        k, _, v = line.partition(":")
-        got[k.strip().lower()] = v.strip()
-    if got.get("transfer-encoding", "").lower() == "chunked":
-        payload = dechunk(payload)
-    return status, got, payload
-
-
-def dechunk(data):
-    out, i = [], 0
-    while True:
-        j = data.index(b"\r\n", i)
-        size = int(data[i:j].split(b";")[0], 16)
-        if size == 0:
-            return b"".join(out)
-        out.append(data[j + 2:j + 2 + size])
-        i = j + 2 + size + 2
+def unix_request(target, method, path, body=b"", timeout=30.0, headers=(), tls=None):
+    """HTTP/1.1 to mailboat or a mailbox. Despite the name (kept for callers), `target`
+    may be any address transport.py accepts: a unix socket path or tls://host:port."""
+    return transport.http_request(target, method, path, body, timeout, headers, tls)
 
 
 class Post:
     """The connection point's own state: who it is, and where to send and collect."""
 
-    def __init__(self, name, mailboat_sock, mailbox_sock, key=None, clock=time.time):
+    def __init__(self, name, mailboat_sock, mailbox_sock, key=None, clock=time.time, tls=None):
         self.name = name
-        self.mailboat_sock = mailboat_sock
+        self.mailboat_sock = mailboat_sock      # an address: unix socket path or tls://host:port
         self.mailbox_sock = mailbox_sock
+        self.tls = tls            # client TLS context, for tls:// addresses
         self.key = key            # raw bytes; the agent never sees it
         self.clock = clock
 
@@ -199,7 +167,7 @@ class Post:
     def send(self, to, body, kind):
         msg = {"v": 1, "from": self.name, "to": to, "kind": kind, "body": body}
         raw = json.dumps(msg, ensure_ascii=False).encode("utf-8")
-        st, hd, payload = unix_request(self.mailboat_sock, "POST", "/v1/msg", raw, headers=self.sign(raw))
+        st, hd, payload = unix_request(self.mailboat_sock, "POST", "/v1/msg", raw, headers=self.sign(raw), tls=self.tls)
         try:
             answer = json.loads(payload) if payload else {}
         except ValueError:
@@ -208,14 +176,15 @@ class Post:
 
     def collect(self, wait, limit):
         path = "/v1/inbox/%s?wait=%d&limit=%d" % (urllib.parse.quote(self.name, safe=""), wait, limit)
-        st, _, payload = unix_request(self.mailbox_sock, "GET", path, timeout=wait + 30)
+        st, _, payload = unix_request(self.mailbox_sock, "GET", path, timeout=wait + 30, tls=self.tls)
         if st != 200:
             raise RuntimeError("mailbox answered %d: %s" % (st, payload.decode("utf-8", "replace")))
         return json.loads(payload)
 
     def ack(self, upto):
         path = "/v1/inbox/%s/ack" % urllib.parse.quote(self.name, safe="")
-        st, _, payload = unix_request(self.mailbox_sock, "POST", path, json.dumps({"upto": upto}).encode())
+        st, _, payload = unix_request(self.mailbox_sock, "POST", path, json.dumps({"upto": upto}).encode(),
+                                      tls=self.tls)
         if st != 200:
             raise RuntimeError("mailbox answered %d to an ack" % st)
 
@@ -582,15 +551,23 @@ def read_key(path):
 def main(argv=None):
     p = argparse.ArgumentParser(description="An agent's messaging connection point (an MCP server).")
     p.add_argument("--name", required=True, help="this agent's mailbox name; all mail is sent under it")
-    p.add_argument("--mailboat", required=True, help="mailboat's unix socket (for sending)")
-    p.add_argument("--mailbox", required=True, help="the mailbox's unix socket (for collecting)")
+    p.add_argument("--mailboat", required=True, help="mailboat's address, for sending: a unix socket "
+                                                     "path, or tls://host:port when HAProxy is on another machine")
+    p.add_argument("--mailbox", required=True, help="the mailbox's address, for collecting (usually this "
+                                                    "host's connector, on a unix socket)")
+    p.add_argument("--tls-ca", help="CA that signed the TLS servers' certificates (default: the system's)")
+    p.add_argument("--tls-cert", help="this agent's client certificate, where a server requires one")
+    p.add_argument("--tls-key", help="the key for --tls-cert")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--stdio", action="store_true", help="speak MCP on stdin/stdout")
     g.add_argument("--listen", metavar="HOST:PORT", help="Streamable HTTP at http://HOST:PORT/mcp (loopback only)")
     p.add_argument("--key-file", help="this sender's HMAC key, base64, in a file only its owner can read; "
                                        "every message is signed with it (mailboat's MAILBOAT_KEYS check)")
     a = p.parse_args(argv)
-    post = Post(a.name, a.mailboat, a.mailbox, key=read_key(a.key_file) if a.key_file else None)
+    for addr in (a.mailboat, a.mailbox):
+        transport.parse_target(addr)          # refuses plain TCP to anything but loopback
+    tls = transport.client_context(a.tls_ca, a.tls_cert, a.tls_key)
+    post = Post(a.name, a.mailboat, a.mailbox, key=read_key(a.key_file) if a.key_file else None, tls=tls)
     if a.stdio:
         run_stdio(post)
         return

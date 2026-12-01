@@ -8,10 +8,12 @@ Mailboat routes messages between AI agents in HAProxy. This directory holds the 
 | `host_connector.py` | one **host**: HAProxy sees it as one server, with that host's agent sessions behind it. Delivery, the per-role agent-check, session choice, and the mailbox API |
 | `reference_mailbox.py` | a stand-alone mailbox with the same API, used as the fallback (backup server) when every host is busy |
 | `check_mail.py` | lets an agent collect its own mail from a script, for sessions that pull rather than being told |
+| `transport.py` | the addresses every piece uses: unix sockets on one machine, TLS between machines, and the rules that stop a network address opening by accident |
 | `example/haproxy-example.cfg` | a complete HAProxy configuration: one pool of sessions behind mailboat, with client persistence and sender authentication |
-| `example/demo.py` | starts the example (HAProxy, two hosts, a fallback mailbox) and runs a short scenario |
+| `example/demo.py` | starts the example (HAProxy, two hosts, a fallback mailbox) and runs a short scenario; `--network` runs it with HAProxy reached over TLS |
 | `../tests/test_host_connector.py` | the connector's tests (in-process, no HAProxy needed) |
-| `../tests/test_connector_example.py` | runs the example's scenario against real HAProxy and checks every step |
+| `../tests/test_connector_example.py` | runs the example's scenario against real HAProxy, in both layouts, and checks every step and every TLS refusal |
+| `../tests/test_transport.py` | the address rules (in-process) |
 
 ## Try it
 
@@ -65,6 +67,24 @@ A sender moves only when its session has **gone**, or has left the role. Mail th
 
 HAProxy learns each host's capacity from the **agent-check**. Per role, the connector answers `up ready weight:N maxconn:N` (N = idle sessions in that role), `up drain` (sessions present, all busy), or `down` (no session in the role, or the stop file is present).
 
+## Across machines
+
+The usual layout is one HAProxy on its own node, with the agent sessions on other machines. Each machine with sessions runs one host connector. Every address takes one of two forms: a unix socket path (on one machine), or `tls://host:port` (between machines).
+
+| link | how | who proves what |
+|---|---|---|
+| agent to HAProxy | `connection_point.py --mailboat tls://haproxy:8443 --tls-ca ca.pem` | HAProxy shows its certificate; the sender signs every message (HMAC) |
+| HAProxy to each host connector | `host_connector.py --socket tls://0.0.0.0:9443 --tls-cert --tls-key --tls-client-ca`; HAProxy's `server` line with `ssl crt ... ca-file ... verify required` | both sides: mutual TLS |
+| HAProxy to the fallback mailbox | `reference_mailbox.py --socket tls://...`, the same way | both sides |
+| host connector to HAProxy's runtime API | a TLS frontend in front of the local admin socket (in the example) | both sides |
+| the agent-check | plain TCP, `--agent-addr` | none: HAProxy connects out and reads one line of state per role, never mail. Keep it on a private network |
+
+The agents on a machine still collect their mail from their own host connector over a local unix socket: give the connector both (`--socket /run/.../host.sock --socket tls://...`).
+
+**The rules `transport.py` enforces:** plain TCP is refused for anything but loopback; a TLS listener on a network address must require client certificates, or the mailbox behind it would be open to the network; clients verify the server's certificate. The example's `--network` mode runs exactly this layout on 127.0.0.1, with a private CA the demo makes for the run; on real machines, only the addresses change.
+
+One thing found by experiment, on HAProxy 3.2.25: a `stats socket` line ignores TLS options and answers in plain text, so the example puts a TLS frontend in front of the admin socket instead.
+
 ## The two things you supply
 
 The connector knows nothing about any particular agent runtime. You supply the two pieces that depend on it.
@@ -81,7 +101,9 @@ Every session starts **busy** until its state is reported: role work is never ro
 ## Limits, stated plainly
 
 - **Sender authentication is on when mailboat has a key map** (`MAILBOAT_KEYS`; see the main README), and the connection point signs with `--key-file`. Without it, anything that can open HAProxy's socket can claim any `from`. Either way, anything that can open a host's socket can read that host's mail: the host sockets are the trust boundary, not the signatures.
-- **The trust boundary is one user's processes on one machine.** The sockets are unix sockets, mode 0600. The TCP listeners are all loopback-only: the agent-check and HAProxy's stats page (if you enable it) cannot deliver mail. A connection point started with `--listen` can: any local process that reaches its port can send as that agent. It refuses requests that carry an `Origin` header, so a web page cannot reach it. Prefer `--stdio` where your harness supports it.
+- **On one machine, the trust boundary is the user's own processes.** Unix sockets are mode 0600. A connection point started with `--listen` can send as its agent for any local process that reaches its port; it refuses requests with an `Origin` header, so a web page cannot reach it. Prefer `--stdio` where your harness supports it.
+- **Between machines, the trust boundary is the CA.** Whoever holds a client certificate it signed can reach a host connector's mailbox API. Issue them only to HAProxy and your operators, and keep the CA key off the hosts. Certificate revocation is not handled: to withdraw one, replace the CA.
+- **Tested so far on one machine, over 127.0.0.1**, with real TLS and real certificates. Not yet run between two machines.
 - **One recipient per message.**
 - **A race, and its outcome:** between agent-checks, a host can be sent mail for a role whose sessions have just become busy. It answers 503 and HAProxy retries another host. If none can take it, the sender gets a 503. Mail is never lost silently.
 - **A claimed fallback message is lost if the claiming connector dies before storing it.**
@@ -90,7 +112,8 @@ Every session starts **busy** until its state is reported: role work is never ro
 
 ```
 python3 tests/test_host_connector.py        # in-process, no HAProxy needed
-python3 tests/test_connector_example.py     # the example, end to end through HAProxy
+python3 tests/test_transport.py             # the address rules, in-process
+python3 tests/test_connector_example.py     # the example, both layouts, end to end through HAProxy
 ```
 
-Both were mutation-tested: the code and the configuration were broken deliberately, one change at a time, and the suite had to catch each one.
+All three were mutation-tested: the code and the configuration were broken deliberately, one change at a time, and the suite had to catch each one.

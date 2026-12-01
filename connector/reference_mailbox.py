@@ -43,12 +43,13 @@ import http.server
 import json
 import os
 import re
-import socketserver
-import stat
 import sys
 import threading
 import time
 import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import transport  # noqa: E402
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_WAIT = 300.0
@@ -257,49 +258,39 @@ def make_handler(store, stop_file):
     return Handler
 
 
-class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
-
-    def handle_error(self, request, client_address):
-        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
-            return
-        super().handle_error(request, client_address)
+UnixServer = transport.UnixHTTPServer     # kept for callers
 
 
-def serve(sock_path, names, store_dir=None, stop_file=None):
-    """Build the server; the caller runs serve_forever(). Socket is mode 0600."""
+def serve(listen_at, names, store_dir=None, stop_file=None, tls=None):
+    """Build the server; the caller runs serve_forever(). `listen_at` is a unix socket
+    path (mode 0600) or tls://host:port (see transport.py)."""
     bad = [n for n in names if not NAME_RE.match(n)]
     if bad:
         raise ValueError("bad mailbox name(s): %s" % ", ".join(bad))
-    if os.path.exists(sock_path):
-        if not stat.S_ISSOCK(os.lstat(sock_path).st_mode):
-            raise ValueError("%s exists and is not a socket; refusing to remove it" % sock_path)
-        os.unlink(sock_path)
     store = Store(names, store_dir)
-    old = os.umask(0o177)
-    try:
-        server = UnixServer(sock_path, make_handler(store, stop_file))
-    finally:
-        os.umask(old)
-    os.chmod(sock_path, 0o600)
-    return server
+    return transport.listen(listen_at, make_handler(store, stop_file), tls)
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Reference mailbox behind mailboat.")
-    p.add_argument("--socket", required=True, help="unix socket to listen on")
+    p.add_argument("--socket", required=True, help="where to listen: a unix socket path, or tls://host:port "
+                                                   "(then --tls-cert, --tls-key and, off loopback, --tls-client-ca)")
+    p.add_argument("--tls-cert", help="server certificate for a tls:// address")
+    p.add_argument("--tls-key", help="the key for --tls-cert")
+    p.add_argument("--tls-client-ca", help="require client certificates signed by this CA")
     p.add_argument("--mailboxes", required=True, help="comma-separated recipient names")
     p.add_argument("--store", help="directory for the journal (omit to keep mail in memory only)")
     p.add_argument("--stop-file", help="while this file exists, /health answers 503 and mail is refused")
     a = p.parse_args(argv)
-    server = serve(a.socket, [n.strip() for n in a.mailboxes.split(",") if n.strip()], a.store, a.stop_file)
+    tls = transport.server_context(a.tls_cert, a.tls_key, a.tls_client_ca) if a.tls_cert else None
+    server = serve(a.socket, [n.strip() for n in a.mailboxes.split(",") if n.strip()], a.store, a.stop_file, tls)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
-        if os.path.exists(a.socket):
+        if transport.parse_target(a.socket).kind == "unix" and os.path.exists(a.socket):
             os.unlink(a.socket)
 
 

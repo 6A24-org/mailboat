@@ -6,8 +6,11 @@
 Runs the demo's own scenario against real HAProxy and checks every fact it shows:
 role routing, client persistence (through a busy session, and moving only when the
 session goes), the fallback when every host is busy, and sender authentication.
-Also checks that the example's sender-authentication rules are IDENTICAL to
-mailboat's own configuration, so the two cannot drift.
+It runs twice: everything on unix sockets, and the NETWORK layout (HAProxy reached
+over TLS, connectors and the fallback behind mutual TLS; needs the openssl command).
+In the network layout it also checks the refusals: no client certificate, a
+certificate from another CA, and plain HTTP to a TLS port. And it checks that the
+example's sender-authentication rules are IDENTICAL to mailboat's own configuration.
 
 Run: python3 tests/test_connector_example.py
 Needs HAProxy (Lua + OpenSSL): on PATH, or MAILBOAT_HAPROXY=/path/to/haproxy.
@@ -15,6 +18,7 @@ Needs HAProxy (Lua + OpenSSL): on PATH, or MAILBOAT_HAPROXY=/path/to/haproxy.
 
 import os
 import shutil
+import socket
 import sys
 import tempfile
 
@@ -52,11 +56,96 @@ def test_rules_identical():
     check("auth rules: not empty", len(mb) >= 10, repr(len(mb)))
 
 
-def test_scenario():
+def network_refusals(ex):
+    """With the network layout running: who may and may not reach a host connector's TLS port."""
+    pki = ex.path("pki")
+    host_a = "tls://127.0.0.1:%d" % ex.port["hostA"]
+    st, _, _ = demo.transport.http_request(host_a, "GET", "/v1/sessions", tls=ex.tls)
+    check("net: a client certificate from the CA is let in (control)", st == 200, st)
+
+    def refused(label, ctx):
+        try:
+            st, _, _ = demo.transport.http_request(host_a, "GET", "/v1/sessions", timeout=5, tls=ctx)
+            check(label, False, "answered %r" % st)
+        except OSError:
+            check(label, True)
+    refused("net: NO client certificate is refused", demo.transport.client_context(os.path.join(pki, "ca.pem")))
+    demo.make_pki(os.path.join(pki, "rogue"), ["rogue"], ca_name="rogueca")
+    rogue = os.path.join(pki, "rogue")
+    refused("net: a certificate from ANOTHER CA is refused",
+            demo.transport.client_context(os.path.join(pki, "ca.pem"), os.path.join(rogue, "rogue.crt"),
+                                          os.path.join(rogue, "rogue.key")))
+    try:
+        s = demo.transport.connect(ex.admin_at, 5, demo.transport.client_context(os.path.join(pki, "ca.pem")))
+        s.sendall(b"show info\n")
+        out = s.recv(4096)
+        s.close()
+        check("net: the runtime API refuses a client with no certificate", not out, repr(out[:40]))
+    except OSError:
+        check("net: the runtime API refuses a client with no certificate", True)
+    s = socket.create_connection(("127.0.0.1", ex.port["hostA"]), timeout=5)
+    try:
+        s.sendall(b"GET /v1/sessions HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        got = b""
+        try:
+            while True:
+                c = s.recv(4096)
+                if not c:
+                    break
+                got += c
+        except OSError:
+            pass
+    finally:
+        s.close()
+    check("net: plain HTTP to the TLS port gets no answer", not got.startswith(b"HTTP/"), repr(got[:40]))
+    # An IMPOSTOR host connector: a certificate from another CA, answering health checks with 200.
+    # Point hostA at it through the runtime API; HAProxy must refuse to trust it (verify required).
+    import http.server
+    import threading
+
+    class Health(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+    imp = demo.transport.listen("tls://127.0.0.1:0", Health,
+                                demo.transport.server_context(os.path.join(rogue, "rogue.crt"),
+                                                              os.path.join(rogue, "rogue.key")))
+    threading.Thread(target=imp.serve_forever, daemon=True).start()
+    try:
+        out = ex.admin("set server pool_reviewers/hostA addr 127.0.0.1 port %d" % imp.server_address[1])
+        check("net: hostA re-pointed at the impostor (setup)", "changed" in out.lower() or "no need" in out.lower()
+              or out.strip() == "", repr(out))
+
+        def op_state():
+            for line in ex.admin("show servers state pool_reviewers").splitlines():
+                f = line.split()
+                if len(f) > 10 and f[1] == "pool_reviewers" and f[3] == "hostA":
+                    return f[5]
+        check("net: HAProxy marks an impostor connector DOWN (it checks the certificate)",
+              demo.wait_for(lambda: op_state() == "0", 8), repr(op_state()))
+    finally:
+        imp.shutdown()
+        imp.server_close()
+    try:
+        demo.transport.http_request("tls://127.0.0.1:%d" % ex.port["vip"], "POST", "/v1/msg", b"{}", timeout=5,
+                                    tls=demo.transport.client_context())
+        check("net: a sender that does not trust the CA does not connect", False)
+    except OSError:
+        check("net: a sender that does not trust the CA does not connect", True)
+
+
+def test_scenario(network=False):
     run = tempfile.mkdtemp(prefix="mailboat-example-test-", dir=os.environ.get("XDG_RUNTIME_DIR"))
-    ex = demo.Example(run).start()
+    ex = demo.Example(run, network=network).start()
     try:
         f = demo.scenario(ex, say=lambda *a: None)
+        if network:
+            network_refusals(ex)
     finally:
         ex.stop()
         shutil.rmtree(run, ignore_errors=True)
@@ -92,6 +181,10 @@ def main():
         print("SKIP scenario: no HAProxy (set MAILBOAT_HAPROXY)")
     else:
         test_scenario()
+        if shutil.which("openssl"):
+            test_scenario(network=True)
+        else:
+            print("SKIP network layout: no openssl command")
     if FAILED:
         print("FAILED %d of %d" % (len(FAILED), PASSED + len(FAILED)))
         sys.exit(1)

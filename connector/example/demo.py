@@ -8,6 +8,7 @@ printing what happens at each step:
 
     python3 demo.py              # run the scenario, then stop everything
     python3 demo.py --keep       # leave it running afterwards, to try by hand
+    python3 demo.py --network    # the same, with HAProxy reached over the network (TLS)
 
 What runs (all as your user, unix sockets mode 0600 in a private directory):
   HAProxy with mailboat     the one address every message goes to (vip.sock)
@@ -19,7 +20,14 @@ The "sessions" are scripted stand-ins: the demo reports their state (idle or bus
 itself, where a real deployment would use --state-command. Senders sign every message
 through the connection point's signing code, with keys the demo makes for the run.
 
-Needs Python 3 and HAProxy (with Lua and OpenSSL) on PATH, or MAILBOAT_HAPROXY=/path.
+With --network, HAProxy is reached as if on its own node: the senders, the host
+connectors, the fallback mailbox and the runtime API all talk over TLS, and every
+hop into a connector or the fallback needs a client certificate (mutual TLS). The
+demo makes a private certificate authority for the run with `openssl`. All
+addresses are on 127.0.0.1; across real machines, only the addresses change.
+
+Needs Python 3 and HAProxy (with Lua and OpenSSL) on PATH, or MAILBOAT_HAPROXY=/path;
+--network also needs the openssl command.
 """
 
 import argparse
@@ -39,6 +47,7 @@ CONNECTION_POINT = os.path.join(HERE, "..")
 MAILBOAT = os.path.join(HERE, "..", "..", "mailboat")
 sys.path.insert(0, CONNECTION_POINT)
 from connection_point import Post, unix_request  # noqa: E402
+import transport  # noqa: E402
 
 HAPROXY = os.environ.get("MAILBOAT_HAPROXY") or shutil.which("haproxy") or "haproxy"
 SESSIONS = {"hostA": ["rev-a1", "rev-a2"], "hostB": ["rev-b1"]}
@@ -66,12 +75,49 @@ def wait_for(pred, timeout=10.0, step=0.05):
     return False
 
 
+def make_pki(d, names, ca_name="ca"):
+    """A private CA in `d` and, for each name, a certificate for localhost and
+    127.0.0.1 usable as server AND client (name.crt, name.key, name.pem = both)."""
+    os.makedirs(d, mode=0o700, exist_ok=True)
+
+    def run(*args):
+        subprocess.run(["openssl"] + list(args), check=True, capture_output=True, cwd=d)
+    run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
+        "-subj", "/CN=example %s" % ca_name, "-keyout", ca_name + ".key", "-out", ca_name + ".pem",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    with open(os.path.join(d, "ext.cnf"), "w") as f:
+        # strict verification (Python's default) wants every one of these
+        f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n"
+                "keyUsage=critical,digitalSignature\nbasicConstraints=critical,CA:FALSE\n"
+                "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
+    for n in names:
+        run("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=" + n,
+            "-keyout", n + ".key", "-out", n + ".csr")
+        run("x509", "-req", "-in", n + ".csr", "-CA", ca_name + ".pem", "-CAkey", ca_name + ".key",
+            "-CAcreateserial", "-days", "2", "-extfile", "ext.cnf", "-out", n + ".crt")
+        with open(os.path.join(d, n + ".pem"), "w") as out:
+            out.write(open(os.path.join(d, n + ".crt")).read() + open(os.path.join(d, n + ".key")).read())
+    for f in os.listdir(d):
+        os.chmod(os.path.join(d, f), 0o600)
+
+
 class Example:
-    def __init__(self, run):
+    def __init__(self, run, network=False):
         self.run = run
+        self.network = network
         self.agent = {"hostA": free_port(), "hostB": free_port()}
         self.procs = {}
         self.keys = {}
+        self.tls = None           # the senders' and the operator's TLS (network layout)
+        if network:
+            self.port = {k: free_port() for k in ("vip", "hostA", "hostB", "fallback", "admin")}
+            self.vip = "tls://127.0.0.1:%d" % self.port["vip"]
+            self.fallback = "tls://127.0.0.1:%d" % self.port["fallback"]
+            self.admin_at = "tls://127.0.0.1:%d" % self.port["admin"]
+        else:
+            self.vip = self.path("vip.sock")
+            self.fallback = self.path("fallback.sock")
+            self.admin_at = self.path("admin.sock")
 
     def path(self, name):
         return os.path.join(self.run, name)
@@ -87,21 +133,43 @@ class Example:
         env = dict(os.environ, MAILBOAT_DIR=MAILBOAT, MAILBOAT_LOCAL_SCOPE="demo:example:example.org",
                    MAILBOAT_KEYS=self.path("keys.map"), EXAMPLE_RUN=self.run,
                    EXAMPLE_AGENT_A=str(self.agent["hostA"]), EXAMPLE_AGENT_B=str(self.agent["hostB"]))
+        pki = self.path("pki")
+        tls_args = {}
+        if self.network:
+            make_pki(pki, ["haproxy", "hostA", "hostB", "fallback", "operator"])
+            env.update(EXAMPLE_NETWORK="1", EXAMPLE_PKI=pki,
+                       **{"EXAMPLE_" + k.upper().replace("HOSTA", "HOST_A").replace("HOSTB", "HOST_B"):
+                          "127.0.0.1:%d" % v for k, v in self.port.items()})
+            ca = os.path.join(pki, "ca.pem")
+            self.tls = transport.client_context(ca, os.path.join(pki, "operator.crt"), os.path.join(pki, "operator.key"))
+            for n in ("hostA", "hostB", "fallback"):
+                tls_args[n] = ["--tls-cert", os.path.join(pki, n + ".crt"), "--tls-key", os.path.join(pki, n + ".key"),
+                               "--tls-client-ca", ca]
+            for n in ("hostA", "hostB"):
+                tls_args[n] += ["--tls-ca", ca, "--socket", "tls://127.0.0.1:%d" % self.port[n]]
         py = sys.executable
         self.procs["fallback"] = subprocess.Popen(
-            [py, os.path.join(CONNECTION_POINT, "reference_mailbox.py"), "--socket", self.path("fallback.sock"),
-             "--mailboxes", "role-reviewers"], stdout=subprocess.DEVNULL)
+            [py, os.path.join(CONNECTION_POINT, "reference_mailbox.py"), "--socket", self.fallback,
+             "--mailboxes", "role-reviewers"] + tls_args.get("fallback", []), stdout=subprocess.DEVNULL)
         for h, names in SESSIONS.items():
+            # The unix socket is for this host's own agents (collecting mail, reporting state);
+            # in the network layout HAProxy delivers over the tls:// address instead.
             cmd = [py, os.path.join(CONNECTOR, "host_connector.py"), "--host", h, "--socket", self.path(h + ".sock"),
-                   "--agent-port", str(self.agent[h]), "--fallback", self.path("fallback.sock"),
+                   "--agent-port", str(self.agent[h]), "--fallback", self.fallback,
                    "--log", self.path(h + ".log"),
                    # a sender whose mail this host claims from the fallback is pointed here
-                   "--haproxy-admin", self.path("admin.sock"), "--server-id", str(SERVER_ID[h]),
-                   "--table", "", "--client-table", "sticky_clients"]
+                   "--haproxy-admin", self.admin_at, "--server-id", str(SERVER_ID[h]),
+                   "--table", "", "--client-table", "sticky_clients"] + tls_args.get(h, [])
             for n in names:
                 cmd += ["--session", n + "=reviewers,mode=pull"]
             self.procs[h] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL)
-        if not wait_for(lambda: all(os.path.exists(self.path(n)) for n in ("fallback.sock", "hostA.sock", "hostB.sock"))):
+
+        def fallback_up():
+            if not self.network:
+                return os.path.exists(self.fallback)
+            transport.connect(self.fallback, 1, self.tls).close()
+            return True
+        if not wait_for(lambda: fallback_up() and all(os.path.exists(self.path(n)) for n in ("hostA.sock", "hostB.sock"))):
             self.stop()
             raise RuntimeError("a connector or the fallback mailbox did not start")
         for h, names in SESSIONS.items():
@@ -141,9 +209,7 @@ class Example:
         return [(m["from"], m["body"]) for m in json.loads(payload)["messages"]]
 
     def admin(self, cmd):
-        s = socket.socket(socket.AF_UNIX)
-        s.settimeout(5)
-        s.connect(self.path("admin.sock"))
+        s = transport.connect(self.admin_at, 5, self.tls)
         s.sendall((cmd + "\n").encode())
         out = b""
         while True:
@@ -167,7 +233,7 @@ class Example:
     def send(self, client, body, key=None):
         """Send as `client` through the connection point's own signing code."""
         k = self.keys.get(client) if key is None else (key or None)    # key=b"": unsigned
-        post = Post(client, self.path("vip.sock"), "/unused", key=k)
+        post = Post(client, self.vip, "/unused", key=k, tls=self.tls)
         st, hd, ans = post.send(["role-reviewers"], body, "chat")
         return st, ans.get("session") or ("fallback" if st == 200 else None)
 
@@ -222,11 +288,11 @@ def scenario(ex, say=print):
     st_m, _ = ex.send("mallory", "m1")
     st_u, _ = ex.send("alice", "u1", key=b"")
     st_f, _ = ex.send("alice", "f1", key=ex.keys["mallory"])
-    post = Post("alice", ex.path("vip.sock"), "/unused", key=ex.keys["alice"])
+    post = Post("alice", ex.vip, "/unused", key=ex.keys["alice"], tls=ex.tls)
     raw = json.dumps({"v": 1, "from": "alice", "to": ["role-reviewers"], "kind": "chat", "body": "r1"}).encode()
     hd = post.sign(raw)
-    first = unix_request(ex.path("vip.sock"), "POST", "/v1/msg", raw, headers=hd)[0]
-    again = unix_request(ex.path("vip.sock"), "POST", "/v1/msg", raw, headers=hd)[0]
+    first = unix_request(ex.vip, "POST", "/v1/msg", raw, headers=hd, tls=ex.tls)[0]
+    again = unix_request(ex.vip, "POST", "/v1/msg", raw, headers=hd, tls=ex.tls)[0]
     facts["auth"] = {"unknown": st_m, "unsigned": st_u, "forged": st_f, "first": first, "replay": again}
     say("   -> unknown sender %d, unsigned %d, forged %d; the same signed message %d, then again %d"
         % (st_m, st_u, st_f, first, again))
@@ -246,12 +312,13 @@ def scenario(ex, say=print):
 def main(argv=None):
     p = argparse.ArgumentParser(description="Agent sessions behind HAProxy: a runnable example.")
     p.add_argument("--keep", action="store_true", help="leave everything running after the scenario")
+    p.add_argument("--network", action="store_true", help="reach HAProxy over the network, with TLS everywhere")
     p.add_argument("--run", help="run directory (default: a new private temporary directory)")
     a = p.parse_args(argv)
     run = a.run or tempfile.mkdtemp(prefix="mailboat-example-", dir=os.environ.get("XDG_RUNTIME_DIR"))
-    ex = Example(run).start()
+    ex = Example(run, network=a.network).start()
     try:
-        print("Running in %s (HAProxy: %s)\n" % (run, ex.path("vip.sock")))
+        print("Running in %s (HAProxy: %s)\n" % (run, ex.vip))
         scenario(ex)
         if a.keep:
             print("\nStill running. Keys for alice, bob, carol and dave are in %s.\nCtrl-C stops everything."
